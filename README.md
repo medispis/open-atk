@@ -28,9 +28,20 @@ cargo run --locked -- set --button bottom --key 0x73 --modifiers 1
 cargo run --locked
 ```
 
-In the TUI, use `Tab` or the left/right arrows to change sections, up/down to scroll, `r` to refresh, and `q` to quit. Wake the mouse and refresh if the receiver times out. Use the `devices` output to find your current path; `/dev/hidraw3` is an example.
+### Terminal interface
 
-In **Controls**, use `[` and `]` to select a DPI stage and `-` or `+` to switch polling rates. Press `Ctrl+S` to review changes, then `Enter` to apply or `Esc` to cancel. For other settings, press `:` and enter the same arguments as `set`, for example `--dpi-stage 2 --dpi 800x850`. Press `Enter` once to review and again to apply. Enter `--help` to see the available options. Demo changes stay in memory.
+The TUI opens on an overview with live battery, DPI, polling, profile, and firmware information. Use `1`–`6`, `Tab`, or the left/right arrows to change tabs:
+
+| Tab | What it shows |
+|---|---|
+| **Overview** | Battery and hardware identity |
+| **DPI** | Active stage, stage count, independent X/Y DPI, colors, and indicator |
+| **Sensor** | Polling, sleep, debounce, sensor mode, and filtering |
+| **Buttons** | Built-in actions, keyboard and media shortcuts, and macro bindings |
+| **Macros** | Read slots, edit individual actions or JSON, import/export, and clear |
+| **Profiles** | Switch onboard profiles, toggle long-range mode, import/export presets, and restore changes |
+
+Use `↑`/`↓` to select a row and `Enter` to open it. Press `a` on the review screen to apply or `Esc` to cancel. `?` opens the key guide, `d` lists receivers, `r` refreshes, `m` opens the full status message, and `q` quits. Wake the mouse before refreshing if it times out. The optional `:` prompt still accepts `set` arguments for batch edits. Try `cargo run --locked -- --demo` to edit simulated settings and macros without opening a device.
 
 Close ATK HUB before applying changes. Each write saves a recovery JSON file in `$XDG_DATA_HOME/open-atk` (default: `~/.local/share/open-atk`). `open-atk restore <file>` restores the edited settings if the device, profile, and values still match the recorded change. It also handles a partially applied write. For the older recovery files that only record stage and rate, pass the saved values to `set` manually.
 

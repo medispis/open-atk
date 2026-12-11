@@ -1,6 +1,6 @@
 # open-atk contributor guide
 
-`open-atk` is a Linux Rust TUI and CLI for the ATK X1 Ultra Max 2.0. Keep the TUI bare bones: use the existing tabs and Controls prompt for new settings. Share argument parsing and device operations between the TUI and CLI.
+`open-atk` is a Linux Rust TUI and CLI for the ATK X1 Ultra Max 2.0. Put settings in their corresponding TUI tabs, with keyboard navigation and a compact layout. Share argument parsing and device operations between the TUI and CLI.
 
 ## Code and hardware
 

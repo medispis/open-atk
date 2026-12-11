@@ -1,24 +1,30 @@
-use std::io::{self, IsTerminal};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
-use std::time::Duration;
+mod view;
+mod work;
 
-use clap::Parser;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use open_atk::{ApplyOutcome, Changes, Error, Settings, Snapshot, WRITABLE_RATES, transport};
-use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph, Tabs, Wrap};
-use ratatui::{DefaultTerminal, Frame};
-
-use crate::{
-    apply_label, battery_label, extra_lines, identity_label, performance_lines, receiver_label,
-    set::SetOptions,
+use std::{
+    io::{self, IsTerminal},
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::Duration,
 };
 
-const TABS: [&str; 4] = ["Overview", "DPI", "Performance", "Controls"];
-const CONTROLS: usize = TABS.len() - 1;
+use clap::Parser;
+use crossterm::{
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
+    execute,
+};
+use open_atk::{
+    Button, Changes, DpiStage, Snapshot,
+    macros::{self, MacroStep},
+};
+
+use crate::{apply_label, set::SetOptions};
+use view::{Action, Editor, Row, Tab};
+use work::{Reply, Task};
 
 pub fn run(demo: bool, path: Option<String>) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -28,96 +34,115 @@ pub fn run(demo: bool, path: Option<String>) -> io::Result<()> {
     }
 
     let mut terminal = ratatui::try_init()?;
-    let result = run_loop(&mut terminal, demo, path);
+    let result = execute!(io::stdout(), EnableBracketedPaste)
+        .and_then(|_| event_loop(&mut terminal, Screen::new(demo, path)));
+    let paste = execute!(io::stdout(), DisableBracketedPaste);
     let restore = ratatui::try_restore();
-    result.and(restore)
+    result.and(paste).and(restore)
 }
 
-fn run_loop(terminal: &mut DefaultTerminal, demo: bool, path: Option<String>) -> io::Result<()> {
-    let mut screen = Screen::new(demo, path);
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut screen: Screen) -> io::Result<()> {
     let mut redraw = true;
     loop {
         if screen.receive() || redraw {
-            terminal.draw(|frame| screen.draw(frame))?;
+            terminal.draw(|frame| view::draw(frame, &screen))?;
             redraw = false;
         }
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let key = match event::read()? {
-            Event::Resize(_, _) => {
+        match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if screen.key(key) {
+                    return Ok(());
+                }
                 redraw = true;
-                continue;
             }
-            Event::Key(key) if key.kind != KeyEventKind::Release => key,
-            _ => continue,
-        };
-        if screen.command.is_some() {
-            screen.command_key(key.code, key.modifiers);
-            redraw = true;
-            continue;
-        }
-        match key.code {
-            KeyCode::Char('q') => {
-                if screen.can_quit() {
-                    return Ok(());
+            Event::Resize(..) => redraw = true,
+            Event::Paste(paste) => {
+                if let Some(Dialog::Input {
+                    text,
+                    cursor,
+                    error,
+                    ..
+                }) = &mut screen.dialog
+                {
+                    let mut available = 12_000_usize.saturating_sub(text.len());
+                    let paste: String = paste
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .take_while(|c| {
+                            let Some(left) = available.checked_sub(c.len_utf8()) else {
+                                return false;
+                            };
+                            available = left;
+                            true
+                        })
+                        .collect();
+                    text.insert_str(*cursor, &paste);
+                    *cursor += paste.len();
+                    *error = None;
+                    redraw = true;
                 }
             }
-            KeyCode::Esc if screen.applying() => {}
-            KeyCode::Esc if screen.review => screen.review = false,
-            KeyCode::Esc if screen.has_draft() => screen.discard(),
-            KeyCode::Esc => return Ok(()),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if screen.can_quit() {
-                    return Ok(());
-                }
-            }
-            KeyCode::Tab | KeyCode::Right => screen.change_tab(1),
-            KeyCode::BackTab | KeyCode::Left => screen.change_tab(TABS.len() - 1),
-            KeyCode::Up => screen.scroll = screen.scroll.saturating_sub(1),
-            KeyCode::Down => screen.scroll = screen.scroll.saturating_add(1),
-            KeyCode::Char('r') if key.kind == KeyEventKind::Press => screen.refresh(),
-            KeyCode::Char('[') if screen.tab == CONTROLS => screen.stage(false),
-            KeyCode::Char(']') if screen.tab == CONTROLS => screen.stage(true),
-            KeyCode::Char('-') if screen.tab == CONTROLS => screen.rate(false),
-            KeyCode::Char('+') if screen.tab == CONTROLS => screen.rate(true),
-            KeyCode::Char(':')
-                if screen.tab == CONTROLS
-                    && !screen.demo
-                    && screen.editable().is_some()
-                    && !screen.has_draft() =>
-            {
-                screen.command = Some(String::new());
-                screen.scroll = 0;
-            }
-            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                screen.review();
-            }
-            KeyCode::Enter if screen.review && key.kind == KeyEventKind::Press => screen.apply(),
-            _ => continue,
+            _ => {}
         }
-        redraw = true;
     }
 }
 
-enum Pending {
-    Read(Receiver<Result<Snapshot, Error>>),
-    Apply(Receiver<Result<ApplyOutcome, Error>>),
+#[derive(Clone, Copy)]
+enum Tone {
+    Info,
+    Success,
+    Error,
+}
+
+enum Dialog {
+    Menu {
+        title: String,
+        rows: Vec<Row>,
+        selected: usize,
+    },
+    Input {
+        editor: Editor,
+        text: String,
+        cursor: usize,
+        error: Option<String>,
+    },
+    Review {
+        summary: String,
+        task: Task,
+    },
+    Message {
+        title: &'static str,
+        text: String,
+        offset: u16,
+    },
+    Help,
+}
+
+struct Job {
+    label: &'static str,
+    writes: bool,
+    refreshing: bool,
+    receiver: Receiver<Result<Reply, String>>,
 }
 
 struct Screen {
     demo: bool,
     path: Option<String>,
-    tab: usize,
-    scroll: u16,
-    result: Option<Result<Snapshot, Error>>,
-    pending: Option<Pending>,
-    draft: Changes,
-    review: bool,
-    needs_refresh: bool,
-    notice: Option<String>,
-    command: Option<String>,
-    staged_command: Option<String>,
+    tab: Tab,
+    selected: usize,
+    snapshot: Option<Snapshot>,
+    read_error: Option<String>,
+    job: Option<Job>,
+    dialog: Option<Dialog>,
+    notice: Option<(Tone, String)>,
+    last_backup: Option<PathBuf>,
+    macro_view: Option<(u8, Vec<MacroStep>)>,
+    macro_baseline: Option<Snapshot>,
+    macro_draft: Option<Vec<MacroStep>>,
+    demo_macros: [Vec<MacroStep>; 12],
 }
 
 impl Screen {
@@ -125,459 +150,644 @@ impl Screen {
         let mut screen = Self {
             demo,
             path,
-            tab: 0,
-            scroll: 0,
-            result: None,
-            pending: None,
-            draft: Changes::default(),
-            review: false,
-            needs_refresh: false,
+            tab: Tab::Overview,
+            selected: 0,
+            snapshot: demo.then(Snapshot::demo),
+            read_error: None,
+            job: None,
+            dialog: None,
             notice: None,
-            command: None,
-            staged_command: None,
+            last_backup: None,
+            macro_view: None,
+            macro_baseline: None,
+            macro_draft: None,
+            demo_macros: std::array::from_fn(|_| Vec::new()),
         };
         screen.refresh();
         screen
     }
 
+    fn message(&mut self, tone: Tone, text: impl Into<String>) {
+        self.notice = Some((tone, text.into()));
+    }
+
     fn refresh(&mut self) {
-        if self.pending.is_some() {
-            return;
-        }
-        if self.has_draft() {
-            self.tab = CONTROLS;
-            self.notice = Some("Press Esc to discard staged changes before refreshing.".into());
-            return;
-        }
-        self.needs_refresh = false;
-        self.notice = None;
-        self.scroll = 0;
-        if self.demo {
-            self.result.get_or_insert_with(|| Ok(Snapshot::demo()));
-        } else {
-            let (send, receive) = mpsc::channel();
-            let path = self.path.clone();
-            thread::spawn(move || {
-                let _ = send.send(transport::read_snapshot(path.as_deref()));
-            });
-            self.result = None;
-            self.pending = Some(Pending::Read(receive));
+        if !self.demo && self.job.is_none() {
+            self.spawn(Task::Refresh);
         }
     }
 
-    fn receive(&mut self) -> bool {
-        let Some(pending) = &self.pending else {
-            return false;
-        };
-        let mut refresh = false;
-        match pending {
-            Pending::Read(channel) => match channel.try_recv() {
-                Ok(result) => self.result = Some(result),
-                Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => {}
-            },
-            Pending::Apply(channel) => match channel.try_recv() {
-                Ok(result) => {
-                    refresh = result.is_ok() && self.staged_command.is_some();
-                    self.finish_apply(result);
-                }
-                Err(TryRecvError::Empty) => return false,
-                Err(TryRecvError::Disconnected) => {
-                    self.needs_refresh = true;
-                    self.notice = Some("Write status unavailable. Refresh before retrying.".into());
-                }
-            },
+    fn spawn(&mut self, task: Task) {
+        if self.job.is_some() {
+            return;
         }
-        self.pending = None;
-        if refresh {
-            let notice = self.notice.take();
-            self.refresh();
-            self.notice = notice;
+        if task.writes() && !self.demo && (self.read_error.is_some() || !self.can_write()) {
+            self.message(
+                Tone::Error,
+                "Refresh a supported device before applying changes.",
+            );
+            return;
+        }
+        if self.demo && self.simulate(&task) {
+            return;
+        }
+        let label = task.label();
+        let writes = task.writes();
+        let refreshing = matches!(task, Task::Refresh);
+        let path = self.path.clone();
+        let snapshot = self.snapshot.clone();
+        let macro_baseline = self
+            .macro_baseline
+            .clone()
+            .zip(self.macro_view.as_ref().map(|(_, steps)| steps.clone()));
+        let (send, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(work::execute(
+                task,
+                path.as_deref(),
+                snapshot,
+                macro_baseline,
+            ));
+        });
+        self.job = Some(Job {
+            label,
+            writes,
+            refreshing,
+            receiver,
+        });
+    }
+
+    fn receive(&mut self) -> bool {
+        let Some(job) = &self.job else { return false };
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                Err("Background operation ended unexpectedly.".into())
+            }
+        };
+        let refreshing = job.refreshing;
+        let wrote = job.writes;
+        self.job = None;
+        match result {
+            Ok(Reply::Snapshot(snapshot)) => {
+                self.snapshot = Some(*snapshot);
+                self.read_error = None;
+                let last = self.tab.rows(self).len().saturating_sub(1);
+                self.selected = self.selected.min(last);
+            }
+            Ok(Reply::Receivers(receivers)) => {
+                if receivers.is_empty() {
+                    self.message(Tone::Info, "No supported USB receivers found.");
+                } else {
+                    self.activate(view::receiver_menu(receivers));
+                }
+            }
+            Ok(Reply::Applied {
+                outcome,
+                edited_macro,
+            }) => {
+                if let Some(path) = &outcome.backup {
+                    self.last_backup = Some(path.clone());
+                }
+                self.message(Tone::Success, apply_label(&outcome));
+                self.macro_view = edited_macro;
+                if self.macro_view.is_none() {
+                    self.macro_baseline = None;
+                }
+                self.macro_draft = None;
+                self.refresh();
+            }
+            Ok(Reply::Macro(slot, steps)) => {
+                self.macro_view = Some((slot, steps));
+                self.macro_baseline = self.snapshot.clone();
+                self.macro_draft = None;
+                self.selected = 0;
+            }
+            Ok(Reply::Review(summary, task)) => self.review(summary, task),
+            Ok(Reply::Notice(text)) => self.message(Tone::Success, text),
+            Err(error) => {
+                if refreshing || wrote {
+                    // A previous snapshot can remain visible, but must not be used for writes.
+                    self.read_error = Some(error.clone());
+                }
+                if wrote {
+                    self.dialog = Some(Dialog::Message {
+                        title: "WRITE STATUS",
+                        text: error.clone(),
+                        offset: 0,
+                    });
+                }
+                self.message(Tone::Error, error);
+            }
         }
         true
     }
 
-    fn change_tab(&mut self, step: usize) {
-        if self.review || self.applying() {
-            return;
+    fn can_write(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.settings.is_some() && (self.demo || snapshot.can_write)
+        })
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        if let Some(dialog) = self.dialog.take() {
+            self.dialog_key(dialog, key);
+            return false;
         }
-        self.tab = (self.tab + step) % TABS.len();
-        self.scroll = 0;
-    }
-
-    fn applying(&self) -> bool {
-        matches!(self.pending, Some(Pending::Apply(_)))
-    }
-
-    fn has_draft(&self) -> bool {
-        self.draft != Changes::default()
-    }
-
-    fn discard(&mut self) {
-        self.draft = Changes::default();
-        self.staged_command = None;
-    }
-
-    fn command_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        let Some(command) = &mut self.command else {
-            return;
-        };
-        match code {
-            KeyCode::Esc => self.command = None,
-            KeyCode::Backspace => {
-                command.pop();
-            }
-            KeyCode::Char(c)
-                if c.is_ascii()
-                    && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && command.len() < 512 =>
-            {
-                command.push(c)
-            }
-            KeyCode::Enter => {
-                let Some(command) = self.command.take() else {
-                    return;
-                };
-                let arguments = command.strip_prefix("set ").unwrap_or(&command);
-                let options = SetOptions::try_parse_from(
-                    std::iter::once("set").chain(arguments.split_whitespace()),
-                )
-                .map_err(|error| error.to_string())
-                .and_then(|options| options.changes().map_err(|error| error.to_string()));
-                match options {
-                    Ok(changes) => {
-                        self.draft = changes;
-                        self.staged_command = Some(arguments.into());
-                        self.notice = None;
-                        self.review();
-                    }
-                    Err(error) => self.notice = Some(error),
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                if self.job.as_ref().is_some_and(|job| job.writes) {
+                    return false;
+                }
+                if key.code == KeyCode::Esc && self.tab == Tab::Macros && self.macro_view.is_some()
+                {
+                    self.activate(Action::MacroList);
+                } else if self.macro_draft.is_some() {
+                    self.message(
+                        Tone::Info,
+                        "Save or discard the macro draft before quitting.",
+                    );
+                    self.open_tab(Tab::Macros);
+                } else {
+                    return true;
                 }
             }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.macro_draft.is_none()
+                    && !self.job.as_ref().is_some_and(|job| job.writes);
+            }
+            KeyCode::Tab | KeyCode::Right => self.open_tab(self.tab.next(1)),
+            KeyCode::BackTab | KeyCode::Left => self.open_tab(self.tab.next(Tab::ALL.len() - 1)),
+            KeyCode::Char(n @ '1'..='6') => self.open_tab(Tab::ALL[usize::from(n as u8 - b'1')]),
+            KeyCode::Down | KeyCode::Char('j') => self.move_to(self.selected.saturating_add(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.move_to(self.selected.saturating_sub(1)),
+            KeyCode::PageDown => self.move_to(self.selected.saturating_add(8)),
+            KeyCode::PageUp => self.move_to(self.selected.saturating_sub(8)),
+            KeyCode::Home => self.move_to(0),
+            KeyCode::End => self.move_to(usize::MAX),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                if let Some(action) = self
+                    .tab
+                    .rows(self)
+                    .into_iter()
+                    .nth(self.selected)
+                    .and_then(|row| row.action)
+                {
+                    self.activate(action);
+                }
+            }
+            KeyCode::Char(':') if self.job.is_none() => {
+                self.activate(Action::Input(Editor::command(), String::new()));
+            }
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('m') => {
+                if let Some((_, text)) = &self.notice {
+                    self.dialog = Some(Dialog::Message {
+                        title: "STATUS",
+                        text: text.clone(),
+                        offset: 0,
+                    });
+                }
+            }
+            KeyCode::Char('d') if !self.demo && self.macro_draft.is_none() => {
+                self.spawn(Task::Discover)
+            }
+            KeyCode::Char('r') if key.kind == KeyEventKind::Press => self.refresh(),
             _ => {}
         }
+        false
     }
 
-    fn can_quit(&mut self) -> bool {
-        if self.has_draft() && !self.applying() {
-            self.tab = CONTROLS;
-            self.scroll = 0;
-            self.notice = Some("Press Esc to discard staged changes before quitting.".into());
-        }
-        !self.has_draft() && !self.applying()
+    fn move_to(&mut self, index: usize) {
+        self.selected = index.min(self.tab.rows(self).len().saturating_sub(1));
     }
 
-    fn editable(&self) -> Option<&Settings> {
-        let Some(Ok(snapshot)) = &self.result else {
-            return None;
-        };
-        if self.pending.is_some() || self.needs_refresh || self.review {
-            return None;
-        }
-        if self.demo || snapshot.can_write {
-            return snapshot.settings.as_ref();
-        }
-        None
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.selected = 0;
     }
 
-    fn stage(&mut self, increase: bool) {
-        if self.staged_command.is_some() {
+    fn activate(&mut self, action: Action) {
+        if self.job.is_some() {
             return;
         }
-        let Some(settings) = self.editable() else {
-            return;
-        };
-        let current = settings.active_stage;
-        let count = settings.dpi_stages.len() as u8;
-        let draft = self.draft.active_stage.unwrap_or(current);
-        let next = if increase {
-            draft.saturating_add(1).min(count)
-        } else {
-            draft.saturating_sub(1).max(1)
-        };
-        self.draft.active_stage = (next != current).then_some(next);
-        self.notice = None;
-    }
-
-    fn rate(&mut self, increase: bool) {
-        if self.staged_command.is_some() {
-            return;
-        }
-        let Some(settings) = self.editable() else {
-            return;
-        };
-        let Some(current) = settings
-            .polling_hz
-            .filter(|rate| WRITABLE_RATES.contains(rate))
-        else {
-            self.notice = Some("The current rate cannot be restored by open-atk.".into());
-            return;
-        };
-        let options = &WRITABLE_RATES;
-        let staged = self.draft.polling_hz.unwrap_or(current);
-        let Some(index) = options.iter().position(|&rate| rate == staged) else {
-            return;
-        };
-        let next = options[(index + if increase { 1 } else { options.len() - 1 }) % options.len()];
-        self.draft.polling_hz = (next != current).then_some(next);
-        self.notice = None;
-    }
-
-    fn review(&mut self) {
-        if self.has_draft() && self.editable().is_some() {
-            self.tab = CONTROLS;
-            self.scroll = 0;
-            self.review = true;
-        }
-    }
-
-    fn apply(&mut self) {
-        self.review = false;
-        let Some(Ok(snapshot)) = &self.result else {
-            return;
-        };
-        let Some(settings) = snapshot.settings.as_ref() else {
-            return;
-        };
-        if self.demo {
-            self.finish_apply(Ok(ApplyOutcome {
-                changed: true,
-                backup: None,
-                active_stage: Some(self.draft.active_stage.unwrap_or(settings.active_stage)),
-                polling_hz: self.draft.polling_hz.or(settings.polling_hz),
-                verified_blocks: Vec::new(),
-                profile: None,
-            }));
-            return;
-        }
-
-        let (send, receive) = mpsc::channel();
-        let baseline = snapshot.clone();
-        let draft = self.draft;
-        thread::spawn(move || {
-            let _ = send.send(transport::apply(
-                Some(&baseline.receiver.path),
-                Some(&baseline),
-                draft,
-            ));
-        });
-        self.pending = Some(Pending::Apply(receive));
-    }
-
-    fn finish_apply(&mut self, result: Result<ApplyOutcome, Error>) {
-        match result {
-            Ok(outcome) => {
-                if let Some(Ok(snapshot)) = &mut self.result
-                    && let Some(settings) = &mut snapshot.settings
-                    && let Some(stage) = outcome.active_stage
-                {
-                    settings.active_stage = stage;
-                    settings.polling_hz = outcome.polling_hz;
-                }
-                self.discard();
-                self.notice = Some(if self.demo {
-                    "Applied to the demo device.".into()
+        match action {
+            Action::Menu(title, rows) => {
+                self.dialog = Some(Dialog::Menu {
+                    title,
+                    rows,
+                    selected: 0,
+                })
+            }
+            Action::Input(editor, text) => {
+                let cursor = text.len();
+                self.dialog = Some(Dialog::Input {
+                    editor,
+                    text,
+                    cursor,
+                    error: None,
+                })
+            }
+            Action::Setting { args, summary } => match settings_from(&args) {
+                Ok(changes) => self.review(summary, Task::Settings(changes)),
+                Err(error) => self.message(Tone::Error, error),
+            },
+            Action::Run(task) => self.spawn(task),
+            Action::Confirm(summary, task) => self.review(summary, task),
+            Action::Device(path) => {
+                self.path = Some(path);
+                self.snapshot = None;
+                self.read_error = None;
+                self.last_backup = None;
+                self.macro_view = None;
+                self.macro_baseline = None;
+                self.open_tab(Tab::Overview);
+                self.refresh();
+            }
+            Action::MacroList => {
+                if self.macro_draft.is_some() {
+                    self.message(
+                        Tone::Info,
+                        "Save or discard the macro draft before leaving this slot.",
+                    );
                 } else {
-                    apply_label(&outcome)
+                    self.macro_view = None;
+                    self.macro_baseline = None;
+                    self.selected = 0;
+                }
+            }
+            Action::MacroDraft(steps) => {
+                self.macro_draft = Some(steps);
+                self.move_to(self.selected);
+            }
+            Action::DiscardMacro => {
+                self.macro_draft = None;
+                self.move_to(self.selected);
+            }
+            Action::RemoveMacro(index) => {
+                if let Some((_, saved)) = &self.macro_view {
+                    let draft = self.macro_draft.get_or_insert_with(|| saved.clone());
+                    if index < draft.len() {
+                        draft.remove(index);
+                    }
+                    self.move_to(self.selected);
+                }
+            }
+            Action::SaveMacro(slot) => {
+                if let Some(steps) = &self.macro_draft {
+                    match macros::validate_steps(steps) {
+                        Ok(()) => self.review(
+                            format!("Save {} actions to macro {slot:02}?", steps.len()),
+                            Task::WriteMacro(slot, steps.clone()),
+                        ),
+                        Err(error) => self.message(Tone::Error, error.to_string()),
+                    }
+                }
+            }
+        }
+    }
+
+    fn review(&mut self, summary: String, task: Task) {
+        if self.macro_draft.is_some() && !matches!(task, Task::WriteMacro(..)) {
+            self.message(
+                Tone::Info,
+                "Save or discard the macro draft before applying other settings.",
+            );
+            return;
+        }
+        if self.demo || (self.can_write() && self.read_error.is_none()) {
+            self.dialog = Some(Dialog::Review { summary, task });
+        } else {
+            self.message(Tone::Error, "This device is read-only or needs a refresh.");
+        }
+    }
+
+    fn dialog_key(&mut self, dialog: Dialog, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            return;
+        }
+        match dialog {
+            Dialog::Help if matches!(key.code, KeyCode::Enter | KeyCode::Char('?')) => {}
+            Dialog::Message {
+                title,
+                text,
+                mut offset,
+            } => {
+                match key.code {
+                    KeyCode::Enter => return,
+                    KeyCode::Up => offset = offset.saturating_sub(1),
+                    KeyCode::Down => {
+                        offset = offset
+                            .saturating_add(1)
+                            .min(u16::try_from(text.len()).unwrap_or(u16::MAX))
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Message {
+                    title,
+                    text,
+                    offset,
                 });
             }
-            Err(error) => {
-                self.needs_refresh = true;
-                self.notice = Some(format!("{error}. Press Esc to discard the draft, then r."));
-            }
-        }
-    }
-
-    fn draw(&mut self, frame: &mut Frame) {
-        let [title, tabs, content, footer] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
-        let mode = if self.demo {
-            "DEMO"
-        } else if matches!(&self.result, Some(Ok(snapshot)) if snapshot.can_write) {
-            "CONNECTED"
-        } else {
-            "READ ONLY"
-        };
-        frame.render_widget(Line::from(format!("open-atk · ATK X1 2.0 · {mode}")), title);
-        frame.render_widget(
-            Tabs::new(TABS)
-                .select(self.tab)
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
-            tabs,
-        );
-        let block = Block::bordered().title(TABS[self.tab]);
-        let inner = block.inner(content);
-        let paragraph = Paragraph::new(self.lines()).wrap(Wrap { trim: true });
-        let max_scroll = paragraph
-            .line_count(inner.width)
-            .saturating_sub(usize::from(inner.height));
-        self.scroll = self
-            .scroll
-            .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
-        frame.render_widget(paragraph.scroll((self.scroll, 0)).block(block), content);
-        frame.render_widget(
-            Line::from("Tab: section  ↑↓: scroll  r: refresh  q: quit"),
-            footer,
-        );
-    }
-
-    fn lines(&self) -> Vec<Line<'static>> {
-        let snapshot = match &self.result {
-            Some(Ok(snapshot)) => snapshot,
-            Some(Err(error)) => return vec![Line::from(error.to_string())],
-            None if self.pending.is_some() => return vec![Line::from("Reading receiver…")],
-            None => return vec![Line::from("Receiver read failed. Press r to retry.")],
-        };
-
-        if self.tab == 0 {
-            let mut lines = vec![
-                Line::from(format!("Receiver: {}", receiver_label(&snapshot.receiver))),
-                Line::from(format!("Battery: {}", battery_label(snapshot))),
-            ];
-            if !self.demo {
-                lines.push(Line::from(identity_label(snapshot)));
-            }
-            if let Some(profile) = snapshot.profile {
-                lines.push(Line::from(format!("Onboard profile: {profile}")));
-            }
-            if let Some(enabled) = snapshot.long_range {
-                lines.push(Line::from(format!(
-                    "Long-range mode: {}",
-                    if enabled { "on" } else { "off" }
-                )));
-            }
-            return lines;
-        }
-        let Some(settings) = &snapshot.settings else {
-            let reason = snapshot
-                .settings_error
-                .as_deref()
-                .unwrap_or("unknown error");
-            return vec![Line::from(format!("Settings unavailable: {reason}"))];
-        };
-        if self.tab == 1 {
-            return settings
-                .dpi_stages
-                .iter()
-                .enumerate()
-                .map(|(index, stage)| {
-                    let number = index + 1;
-                    let active = if number == usize::from(settings.active_stage) {
-                        " · active"
-                    } else {
-                        ""
-                    };
-                    Line::from(format!(
-                        "{number}: {} × {} DPI ({}){active}",
-                        stage.x, stage.y, stage.color
-                    ))
-                })
-                .collect();
-        }
-        if self.tab == CONTROLS {
-            return self.controls(snapshot, settings);
-        }
-        performance_lines(settings)
-            .into_iter()
-            .chain(extra_lines(settings))
-            .map(Line::from)
-            .collect()
-    }
-
-    fn controls(&self, snapshot: &Snapshot, settings: &Settings) -> Vec<Line<'static>> {
-        if !self.demo && !snapshot.can_write {
-            return vec![Line::from(
-                "Writes are not verified for this mouse and firmware.",
-            )];
-        }
-        if let Some(command) = &self.command {
-            return vec![
-                Line::from("Enter a set command, for example --dpi-stage 2 --dpi 800x850."),
-                Line::from("Enter: review · Esc: cancel · Type --help for available options."),
-                Line::from(format!(": {command}")),
-            ];
-        }
-        let mut lines = vec![
-            Line::from(match self.draft.active_stage {
-                Some(stage) => format!("DPI stage: {} → {stage}", settings.active_stage),
-                None => format!("DPI stage: {}", settings.active_stage),
-            }),
-            Line::from({
-                let current = settings
-                    .polling_hz
-                    .map_or_else(|| "unknown".into(), |rate| format!("{rate} Hz"));
-                match self.draft.polling_hz {
-                    Some(rate) => format!("Polling rate: {current} → {rate} Hz"),
-                    None => format!("Polling rate: {current}"),
+            Dialog::Menu {
+                title,
+                mut rows,
+                mut selected,
+            } => {
+                if key.code == KeyCode::Enter
+                    && key.kind == KeyEventKind::Press
+                    && let Some(action) = rows.get_mut(selected).and_then(|row| row.action.take())
+                {
+                    self.activate(action);
+                    return;
                 }
-            }),
-            Line::default(),
-        ];
-        let help = if self.applying() {
-            "Applying and reading back settings…"
-        } else if self.review {
-            "Enter: confirm Apply  Esc: cancel review"
-        } else if self.needs_refresh {
-            "Displayed values may be stale."
-        } else {
-            "[ / ]: stage  - / +: polling  :: other settings  Ctrl+S: review  Esc: discard"
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = (selected + 1).min(rows.len().saturating_sub(1))
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Menu {
+                    title,
+                    rows,
+                    selected,
+                });
+            }
+            Dialog::Input {
+                editor,
+                mut text,
+                mut cursor,
+                mut error,
+            } => {
+                match key.code {
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        match editor.submit(&text, self) {
+                            Ok(action) => {
+                                self.activate(action);
+                                return;
+                            }
+                            Err(reason) => error = Some(reason),
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        let previous = text[..cursor]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(index, _)| index);
+                        text.replace_range(previous..cursor, "");
+                        cursor = previous;
+                        error = None;
+                    }
+                    KeyCode::Delete => {
+                        if let Some(c) = text[cursor..].chars().next() {
+                            text.replace_range(cursor..cursor + c.len_utf8(), "");
+                            error = None;
+                        }
+                    }
+                    KeyCode::Left => {
+                        cursor = text[..cursor]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(index, _)| index)
+                    }
+                    KeyCode::Right => {
+                        cursor += text[cursor..].chars().next().map_or(0, char::len_utf8)
+                    }
+                    KeyCode::Home => cursor = 0,
+                    KeyCode::End => cursor = text.len(),
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        text.clear();
+                        cursor = 0;
+                        error = None;
+                    }
+                    KeyCode::Char(c)
+                        if c != '\n'
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && !c.is_control()
+                            && text.len() + c.len_utf8() <= 12_000 =>
+                    {
+                        text.insert(cursor, c);
+                        cursor += c.len_utf8();
+                        error = None;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Input {
+                    editor,
+                    text,
+                    cursor,
+                    error,
+                });
+            }
+            Dialog::Review { task, .. }
+                if key.code == KeyCode::Char('a') && key.kind == KeyEventKind::Press =>
+            {
+                self.spawn(task)
+            }
+            dialog => self.dialog = Some(dialog),
+        }
+    }
+
+    fn simulate(&mut self, task: &Task) -> bool {
+        match task {
+            Task::Settings(changes) => {
+                if let Some(snapshot) = &mut self.snapshot {
+                    apply_demo(snapshot, *changes);
+                }
+                self.message(Tone::Success, "Applied in demo mode.");
+            }
+            Task::ReadMacro(slot) => {
+                self.macro_view = Some((*slot, self.demo_macros[usize::from(*slot - 1)].clone()));
+                self.selected = 0;
+            }
+            Task::WriteMacro(slot, steps) => {
+                self.demo_macros[usize::from(*slot - 1)].clone_from(steps);
+                self.macro_view = Some((*slot, steps.clone()));
+                self.macro_draft = None;
+                self.message(Tone::Success, "Macro saved in demo mode.");
+            }
+            Task::ReadMacroFile(..) | Task::Export(..) => return false,
+            _ => self.message(Tone::Info, "This operation needs a connected device."),
+        }
+        true
+    }
+}
+
+fn settings_from(args: &str) -> Result<Changes, String> {
+    let args = args.trim();
+    let args = args.strip_prefix("set ").unwrap_or(args);
+    SetOptions::try_parse_from(std::iter::once("set").chain(args.split_whitespace()))
+        .map_err(|error| error.to_string())?
+        .changes()
+        .map_err(|error| error.to_string())
+}
+
+fn apply_demo(snapshot: &mut Snapshot, changes: Changes) {
+    snapshot.profile = changes.profile.or(snapshot.profile);
+    snapshot.long_range = changes.long_range.or(snapshot.long_range);
+    let Some(settings) = &mut snapshot.settings else {
+        return;
+    };
+    settings.polling_hz = changes.polling_hz.or(settings.polling_hz);
+    if let Some(count) = changes.stage_count.filter(|count| (1..=8).contains(count)) {
+        settings
+            .dpi_stages
+            .resize_with(usize::from(count), || DpiStage {
+                x: 800,
+                y: 800,
+                color: "#FFFFFF".into(),
+            });
+    }
+    settings.active_stage = changes
+        .active_stage
+        .unwrap_or(settings.active_stage)
+        .clamp(1, settings.dpi_stages.len() as u8);
+    if let Some(dpi) = changes.dpi
+        && let Some(stage) = dpi
+            .stage
+            .checked_sub(1)
+            .and_then(|index| settings.dpi_stages.get_mut(usize::from(index)))
+    {
+        if let Some([x, y]) = dpi.values {
+            stage.x = x;
+            stage.y = y;
+        }
+        if let Some([r, g, b]) = dpi.color {
+            stage.color = format!("#{r:02X}{g:02X}{b:02X}");
+        }
+    }
+    settings.debounce_ms = changes.debounce_ms.unwrap_or(settings.debounce_ms);
+    settings.sleep_seconds = changes.sleep_seconds.unwrap_or(settings.sleep_seconds);
+    settings.sensor_mode = changes.sensor_mode.unwrap_or(settings.sensor_mode);
+    settings.sensor_sleep_enabled = changes
+        .sensor_sleep_enabled
+        .or(changes.sleep_seconds.map(|_| true))
+        .or(settings.sensor_sleep_enabled);
+    settings.motion_sync = changes.motion_sync.or(settings.motion_sync);
+    settings.angle_snap = changes.angle_snap.or(settings.angle_snap);
+    settings.ripple_control = changes.ripple_control.or(settings.ripple_control);
+    settings.rotation = changes.rotation.or(settings.rotation);
+    settings.dpi_light = changes.dpi_light.or(settings.dpi_light);
+    if let Some(edit) = changes.button
+        && let Some(buttons) = &mut settings.buttons
+    {
+        let index = match edit.button {
+            Button::Left => 0,
+            Button::Right => 1,
+            Button::Middle => 2,
+            Button::Back => 3,
+            Button::Forward => 4,
+            Button::Bottom => 5,
         };
-        if let Some(staged) = &self.staged_command {
-            lines.push(Line::from(format!("Staged command: {staged}")));
-        }
-        lines.push(Line::from(help));
-        if let Some(notice) = &self.notice {
-            lines.push(Line::from(notice.clone()));
-        }
-        lines
+        buttons[index] = edit.action;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
+    use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
 
-    #[test]
-    fn demo_renders_values_when_switching_sections() {
-        let mut screen = Screen::new(true, None);
-        let mut terminal = Terminal::new(TestBackend::new(72, 12)).unwrap();
-        for label in ["Battery: 73%", "1600 × 1600 DPI", "Polling rate: 1000 Hz"] {
-            terminal.draw(|frame| screen.draw(frame)).unwrap();
-            let text: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(text.contains(label), "missing {label}");
-            screen.change_tab(1);
-        }
+    fn press(screen: &mut Screen, code: KeyCode) {
+        assert!(!screen.key(KeyEvent::new(code, KeyModifiers::NONE)));
     }
 
     #[test]
-    fn demo_apply_keeps_changes_staged_until_confirmation() {
+    fn stage_selection_requires_a_separate_apply_key() {
         let mut screen = Screen::new(true, None);
-        screen.stage(false);
-        screen.rate(false);
-        let settings = screen.editable().unwrap();
-        assert_eq!(settings.active_stage, 2);
-        assert_eq!(settings.polling_hz, Some(1000));
-        assert!(!screen.can_quit());
-        screen.review();
-        assert!(screen.review);
-        screen.apply();
-        let settings = screen.editable().unwrap();
-        assert_eq!(settings.active_stage, 1);
-        assert_eq!(settings.polling_hz, Some(500));
-        assert!(!screen.has_draft());
+        press(&mut screen, KeyCode::Char('2'));
+        press(&mut screen, KeyCode::Enter);
+        press(&mut screen, KeyCode::Enter);
+        assert!(matches!(screen.dialog, Some(Dialog::Review { .. })));
+        press(&mut screen, KeyCode::Enter);
+        assert_eq!(
+            screen
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .settings
+                .as_ref()
+                .unwrap()
+                .active_stage,
+            2
+        );
+        press(&mut screen, KeyCode::Char('a'));
+        assert_eq!(
+            screen
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .settings
+                .as_ref()
+                .unwrap()
+                .active_stage,
+            1
+        );
+        assert!(screen.dialog.is_none());
+    }
+
+    #[test]
+    fn macro_actions_can_be_drafted_in_the_editor() {
+        let mut screen = Screen::new(true, None);
+        press(&mut screen, KeyCode::Char('5'));
+        press(&mut screen, KeyCode::Enter);
+        screen.move_to(2);
+        press(&mut screen, KeyCode::Enter);
+        press(&mut screen, KeyCode::Enter);
+        assert_eq!(screen.macro_draft.as_ref().unwrap().len(), 1);
+        screen.move_to(3);
+        press(&mut screen, KeyCode::Enter);
+        assert!(
+            screen.dialog.is_none(),
+            "must reject a macro that leaves a key down"
+        );
+        screen.move_to(2);
+        press(&mut screen, KeyCode::Enter);
+        screen.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "key_up 4 10".chars() {
+            press(&mut screen, KeyCode::Char(ch));
+        }
+        press(&mut screen, KeyCode::Enter);
+        screen.move_to(3);
+        press(&mut screen, KeyCode::Enter);
+        assert!(screen.demo_macros[0].is_empty());
+        press(&mut screen, KeyCode::Char('a'));
+        assert_eq!(screen.demo_macros[0].len(), 2);
+        assert!(screen.macro_draft.is_none());
+    }
+
+    #[test]
+    fn renders_all_pages_at_wide_and_compact_sizes() {
+        let mut screen = Screen::new(true, None);
+        for (width, height) in [(106, 25), (45, 11)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for (tab, label) in Tab::ALL.into_iter().zip([
+                "73%",
+                "Active stage",
+                "Polling rate",
+                "left",
+                "Slot 01",
+                "Onboard profile",
+            ]) {
+                screen.open_tab(tab);
+                terminal.draw(|frame| view::draw(frame, &screen)).unwrap();
+                let contents: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert!(
+                    contents.contains(label),
+                    "{label} missing at {width} columns"
+                );
+            }
+        }
     }
 }

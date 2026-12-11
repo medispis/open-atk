@@ -216,6 +216,23 @@ fn open_writer(path: Option<&str>) -> Result<(Receiver, HidDevice, MouseIdentity
     Ok((receiver, device, identity))
 }
 
+fn check_target(
+    baseline: Option<&Snapshot>,
+    receiver: &Receiver,
+    identity: &MouseIdentity,
+    profile: u8,
+) -> Result<(), Error> {
+    if let Some(baseline) = baseline
+        && (baseline.receiver.path != receiver.path
+            || baseline.receiver.serial != receiver.serial
+            || baseline.identity.as_ref() != Some(identity)
+            || baseline.profile != Some(profile))
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 pub fn apply(
     path: Option<&str>,
     baseline: Option<&Snapshot>,
@@ -224,6 +241,7 @@ pub fn apply(
     let (directory, _lock) = store::lock_writer()?;
     let (receiver, device, identity) = open_writer(path)?;
     let profile = read_profile(&device)?;
+    check_target(baseline, &receiver, &identity, profile)?;
     let current: [u8; 10] = read_block(&device, 0, GENERAL_LEN)?
         .try_into()
         .map_err(|_| Error::Invalid("general settings block length"))?;
@@ -258,11 +276,7 @@ pub fn apply(
         }
     }
     if let Some(baseline) = baseline
-        && (baseline.receiver.path != receiver.path
-            || baseline.receiver.serial != receiver.serial
-            || baseline.identity.as_ref() != Some(&identity)
-            || baseline.profile != Some(profile)
-            || edits.iter().any(|edit| !matches_baseline(baseline, edit)))
+        && edits.iter().any(|edit| !matches_baseline(baseline, edit))
     {
         return Err(Error::Conflict);
     }
@@ -357,9 +371,21 @@ pub fn restore(path: Option<&str>, file: &Path) -> Result<ApplyOutcome, Error> {
 }
 
 pub fn read_macro(path: Option<&str>, slot: u8) -> Result<Vec<MacroStep>, Error> {
-    let (_, device) = open(path)?;
-    if identity(&device)?.cid_mid[..2] != WRITE_IDENTITY.cid_mid[..2] {
+    read_macro_with_baseline(path, slot, None)
+}
+
+pub fn read_macro_with_baseline(
+    path: Option<&str>,
+    slot: u8,
+    baseline: Option<&Snapshot>,
+) -> Result<Vec<MacroStep>, Error> {
+    let (receiver, device) = open(path)?;
+    let identity = identity(&device)?;
+    if identity.cid_mid[..2] != WRITE_IDENTITY.cid_mid[..2] {
         return Err(Error::Invalid("mouse model unavailable or not recognized"));
+    }
+    if baseline.is_some() {
+        check_target(baseline, &receiver, &identity, read_profile(&device)?)?;
     }
     macros::read_slot(slot, |address, len| read_block(&device, address, len))
 }
@@ -369,9 +395,25 @@ pub fn write_macro(
     slot: u8,
     steps: &[MacroStep],
 ) -> Result<ApplyOutcome, Error> {
+    write_macro_with_baseline(path, slot, steps, None)
+}
+
+pub fn write_macro_with_baseline(
+    path: Option<&str>,
+    slot: u8,
+    steps: &[MacroStep],
+    baseline: Option<(&Snapshot, &[MacroStep])>,
+) -> Result<ApplyOutcome, Error> {
     let (directory, _lock) = store::lock_writer()?;
     let (receiver, device, identity) = open_writer(path)?;
     let profile = read_profile(&device)?;
+    if let Some((snapshot, original)) = baseline {
+        check_target(Some(snapshot), &receiver, &identity, profile)?;
+        let current = macros::read_slot(slot, |address, len| read_block(&device, address, len))?;
+        if current != original {
+            return Err(Error::Conflict);
+        }
+    }
     let general = read_block(&device, 0, GENERAL_LEN)?;
     protocol::check_no_assigned_macros(
         |address, len| read_block(&device, address, len),
@@ -396,12 +438,22 @@ pub fn import_preset(
     preset: &Preset,
     apply: bool,
 ) -> Result<ApplyOutcome, Error> {
+    import_preset_with_baseline(path, preset, apply, None)
+}
+
+pub fn import_preset_with_baseline(
+    path: Option<&str>,
+    preset: &Preset,
+    apply: bool,
+    baseline: Option<&Snapshot>,
+) -> Result<ApplyOutcome, Error> {
     let writer = apply.then(store::lock_writer).transpose()?;
     let (receiver, device, identity) = open_writer(path)?;
     if preset.model != identity.cid_mid[..2] {
         return Err(Error::Conflict);
     }
     let profile = read_profile(&device)?;
+    check_target(baseline, &receiver, &identity, profile)?;
     let current: [u8; 10] = read_block(&device, 0, GENERAL_LEN)?
         .try_into()
         .map_err(|_| Error::Invalid("general settings block length"))?;
