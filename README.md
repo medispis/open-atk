@@ -14,6 +14,10 @@ No browser, account, or background service. Connect through the Compx 8K Nano re
 
 > Independent community project. Not affiliated with ATK or Compx.
 
+## About the code
+
+Most of the code in this repository was written with AI coding tools. I use them to speed up implementation, not to decide what is correct: protocol changes are checked against my X1 Ultra Max 2.0, and the test suite covers protocol codecs and TUI workflows. I call out the remaining hardware checks below; button-triggered macro and shortcut behavior still needs a physical test.
+
 ## What the interface looks like
 
 Captured from `open-atk --demo`. Demo data is simulated; the layout and controls are the real TUI.
