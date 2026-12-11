@@ -30,6 +30,10 @@ Captured from `open-atk --demo`. Demo data is simulated; the layout and controls
 |---|---|---|
 | <img src="docs/images/tui-buttons.png" alt="Six button mappings" width="370"> | <img src="docs/images/tui-macro.png" alt="Onboard macro slot list" width="370"> | <img src="docs/images/tui-profiles.png" alt="Onboard profile and long-range controls" width="370"> |
 
+| Before a write | Editing a macro action |
+|---|---|
+| <img src="docs/images/tui-review.png" alt="Review dialog before applying a setting change" width="560"> | <img src="docs/images/tui-macro-editor.png" alt="Inline macro action editor with a key press and delay" width="560"> |
+
 ## Supported device
 
 The verified target is the **ATK X1 Ultra Max 2.0** (mouse ID `01 20 34`) through the **Compx Wireless mouse 8k NANO dongle-L** (`373b:11fe`, interface `01`). This receiver is 2.4 GHz. ATK HUB identifies it as having no receiver lighting.
@@ -57,8 +61,16 @@ Requirements: Rust 1.89 or newer, `pkg-config`, and the system udev development 
 | Fedora | `systemd-devel` |
 | Arch Linux | `systemd-libs` |
 
+Build a release binary and install it to `~/.cargo/bin`:
+
 ```sh
 cargo build --locked --release
+cargo install --path . --locked
+```
+
+Or run from the project directory without installing:
+
+```sh
 cargo run --locked -- --demo
 cargo run --locked -- devices
 cargo run --locked -- status
@@ -66,7 +78,7 @@ cargo run --locked -- status --json
 cargo run --locked
 ```
 
-`cargo run --locked -- --demo` is safe to use without a mouse. It simulates setting changes and macro editing in memory. Commands that need a real receiver do not write in demo mode.
+`--demo` is safe to use without a mouse. It simulates setting changes and macro editing in memory. Commands that require a physical receiver refuse to write in demo mode.
 
 ### Device permissions
 
@@ -116,7 +128,7 @@ open-atk set --profile 2
 open-atk set --long-range on
 ```
 
-`open-atk status --json` is suitable for scripts. Use `open-atk set --help` for the complete option list.
+`open-atk status --json` is suitable for scripts. CLI `set` commands write immediately; use the TUI when you want to review the change first. Run `open-atk set --help` for the full option list.
 
 ### Macros
 
@@ -147,7 +159,7 @@ A preset contains DPI and sensor settings. It does not contain button assignment
 ```sh
 open-atk preset export > my-profile.json
 open-atk preset import my-profile.json            # validate and preview; no write
-open-atk preset import my-profile.json --apply    # apply after review
+open-atk preset import my-profile.json --apply    # write immediately; recovery is saved
 ```
 
 Before every change, `open-atk` saves a recovery JSON file under `$XDG_DATA_HOME/open-atk` (normally `~/.local/share/open-atk`). The TUI offers **Restore last change**. The CLI accepts the recovery file directly:
@@ -159,6 +171,16 @@ open-atk restore ~/.local/share/open-atk/recovery-....json
 Restore checks the target mouse, active profile, and current values. It stops rather than overwriting a value that has changed since the backup.
 
 Close ATK HUB before writing settings. It can otherwise update the same mouse at the same time.
+
+## Troubleshooting
+
+| Symptom | What to try |
+|---|---|
+| `no supported receiver found` | Check that the 8K Nano receiver is connected. Other receiver IDs are not supported yet. |
+| `permission denied` | Install the udev rule above, reconnect the receiver, then start a new session if your desktop does not grant access immediately. |
+| `receiver did not answer` | Wake the mouse, check its wireless connection, and press `r`. Reads do not send settings writes. |
+| `writes are not verified for this mouse and firmware` | This revision is read-only. Check the compatibility notes in [`docs/protocol.md`](docs/protocol.md); do not force a write. |
+| `settings changed since the last read` | Refresh, review the current values, then re-enter the change. Another utility may have written to the mouse. |
 
 ## How writes are handled
 
