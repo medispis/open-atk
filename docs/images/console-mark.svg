@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="174" viewBox="0 0 920 174" fill="none">
+  <rect width="920" height="174" rx="18" fill="#161B24"/>
+  <rect x="1" y="1" width="918" height="172" rx="17" stroke="#343E4D"/>
+  <path d="M52 50c0-19 15-34 34-34h32c19 0 34 15 34 34v70c0 31-22 54-50 54h-2c-28 0-48-23-48-54V50Z" fill="#202836" stroke="#65758B" stroke-width="2"/>
+  <path d="M102 17v50m-16-2h32" stroke="#42C7D9" stroke-width="3" stroke-linecap="round"/>
+  <rect x="94" y="25" width="16" height="34" rx="8" fill="#161B24" stroke="#60748B" stroke-width="2"/>
+  <path d="M102 32v7" stroke="#42C7D9" stroke-width="3" stroke-linecap="round"/>
+  <path d="M77 91c15 7 35 7 50 0" stroke="#364658" stroke-width="2"/>
+  <circle cx="72" cy="87" r="3" fill="#E5B765"/>
+  <circle cx="132" cy="87" r="3" fill="#42C7D9"/>
+  <text x="204" y="63" fill="#42C7D9" font-family="monospace" font-size="14" letter-spacing="3">LOCAL DEVICE CONSOLE</text>
+  <text x="202" y="112" fill="#E2E8F0" font-family="monospace" font-size="38" font-weight="700" letter-spacing="-1">open-atk</text>
+  <path d="M440 43v87" stroke="#343E4D"/>
+  <text x="476" y="70" fill="#D5DCE7" font-family="monospace" font-size="16">ATK X1 Ultra Max 2.0</text>
+  <text x="476" y="100" fill="#8D9AAF" font-family="monospace" font-size="14">Rust  ·  Linux  ·  keyboard-driven</text>
+  <rect x="476" y="119" width="95" height="23" rx="11" fill="#202836"/>
+  <circle cx="491" cy="130.5" r="4" fill="#8CCF91"/>
+  <text x="502" y="135" fill="#B8C6D9" font-family="monospace" font-size="11">NO CLOUD</text>
+  <rect x="580" y="119" width="113" height="23" rx="11" fill="#202836"/>
+  <circle cx="595" cy="130.5" r="4" fill="#42C7D9"/>
+  <text x="606" y="135" fill="#B8C6D9" font-family="monospace" font-size="11">READ-BACK</text>
+</svg>
